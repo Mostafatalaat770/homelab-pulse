@@ -40,6 +40,25 @@ const mockK8s: K8sClient = {
   async listCronJobs() {
     return [{ name: "sure-backup", namespace: "sure", schedule: "0 2 * * *", suspend: false, lastSchedule: null }];
   },
+  async getPodLogs(namespace: string, pod: string, tailLines = 50) {
+    return `[${namespace}/${pod}] tail=${tailLines} ok`;
+  },
+  async listEvents(namespace?: string) {
+    return [
+      {
+        namespace: namespace ?? "sure",
+        name: "sure-web-1",
+        type: "Normal",
+        reason: "Started",
+        message: "Started container sure-web",
+        count: 1,
+        lastTimestamp: "2026-12-05T10:00:00Z",
+      },
+    ];
+  },
+  async getNodeMetrics() {
+    return [{ name: "oci-arm-01", cpu: "320m", memory: "5100Mi", timestamp: "2026-12-05T10:00:00Z" }];
+  },
 };
 
 const app = createApp({ k8s: mockK8s, gitSha: "1a2b3c4d", tailnetDomain: "example.ts.net" });
@@ -138,7 +157,7 @@ describe("homelab-pulse", () => {
     );
     expect(okRes.status).toBe(200);
     const okJson = (await okRes.json()) as any;
-    expect(okJson.result.tools).toHaveLength(4);
+    expect(okJson.result.tools).toHaveLength(7);
 
     const wrongPathRes = await authedApp(
       new Request("http://localhost/mcp/wrong", {
@@ -158,6 +177,22 @@ describe("homelab-pulse", () => {
     );
     expect(okPathRes.status).toBe(200);
     const okPathJson = (await okPathRes.json()) as any;
-    expect(okPathJson.result.tools).toHaveLength(4);
+    expect(okPathJson.result.tools).toHaveLength(7);
+
+    const metricsRes = await authedApp(
+      new Request("http://localhost/mcp/super-secret", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "node_metrics" },
+        }),
+      })
+    );
+    expect(metricsRes.status).toBe(200);
+    const metricsJson = (await metricsRes.json()) as any;
+    expect(JSON.parse(metricsJson.result.content[0].text)[0].name).toBe("oci-arm-01");
   });
 });

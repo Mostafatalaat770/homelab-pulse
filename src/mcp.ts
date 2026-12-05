@@ -34,6 +34,37 @@ const TOOLS = [
     description: "List all Kubernetes CronJobs with schedules and last scheduled timestamps.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "get_pod_logs",
+    description: "Fetch the most recent log lines for a specific Kubernetes pod.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        namespace: { type: "string", description: "Kubernetes namespace of the pod" },
+        pod: { type: "string", description: "Exact pod name" },
+        tailLines: { type: "number", description: "Number of trailing log lines (1-200, default 50)" },
+      },
+      required: ["namespace", "pod"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_events",
+    description: "List recent Kubernetes cluster events (warnings and normal events), newest first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        namespace: { type: "string", description: "Optional namespace filter" },
+        limit: { type: "number", description: "Max events to return (1-100, default 30)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "node_metrics",
+    description: "Get live CPU and memory usage for cluster nodes from Kubernetes metrics-server.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -83,6 +114,25 @@ export async function handleMcpRequest(
       data = await k8s.listArgoApps();
     } else if (toolName === "list_cronjobs") {
       data = await k8s.listCronJobs();
+    } else if (toolName === "get_pod_logs") {
+      if (typeof args.namespace !== "string" || typeof args.pod !== "string" || !args.namespace || !args.pod) {
+        return {
+          status: 200,
+          payload: {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Missing required arguments: namespace and pod" },
+          },
+        };
+      }
+      const tail = typeof args.tailLines === "number" ? args.tailLines : 50;
+      data = await k8s.getPodLogs(args.namespace, args.pod, tail);
+    } else if (toolName === "list_events") {
+      const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
+      const limit = typeof args.limit === "number" ? args.limit : 30;
+      data = await k8s.listEvents(ns, limit);
+    } else if (toolName === "node_metrics") {
+      data = await k8s.getNodeMetrics();
     } else {
       return {
         status: 200,

@@ -52,11 +52,31 @@ export interface ClusterOverview {
   error?: string;
 }
 
+export interface EventSummary {
+  namespace: string;
+  name: string;
+  type: string;
+  reason: string;
+  message: string;
+  count: number;
+  lastTimestamp: string | null;
+}
+
+export interface NodeMetricsSummary {
+  name: string;
+  cpu: string;
+  memory: string;
+  timestamp: string;
+}
+
 export interface K8sClient {
   getClusterOverview(): Promise<ClusterOverview>;
   listPods(namespace?: string): Promise<PodSummary[]>;
   listArgoApps(): Promise<ArgoAppSummary[]>;
   listCronJobs(): Promise<CronJobSummary[]>;
+  getPodLogs(namespace: string, pod: string, tailLines?: number): Promise<string>;
+  listEvents(namespace?: string, limit?: number): Promise<EventSummary[]>;
+  getNodeMetrics(): Promise<NodeMetricsSummary[]>;
 }
 
 async function k8sGet<T>(path: string, token: string): Promise<T> {
@@ -69,6 +89,17 @@ async function k8sGet<T>(path: string, token: string): Promise<T> {
     throw new Error(`K8s API ${path} returned ${res.status}`);
   }
   return (await res.json()) as T;
+}
+
+async function k8sGetText(path: string, token: string): Promise<string> {
+  const res = await fetch(`${K8S_HOST}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    tls: { rejectUnauthorized: false },
+  } as RequestInit);
+  if (!res.ok) {
+    throw new Error(`K8s API ${path} returned ${res.status}`);
+  }
+  return await res.text();
 }
 
 function mapPod(item: any): PodSummary {
@@ -147,6 +178,48 @@ export function createInClusterK8sClient(): K8sClient {
       if (!token) return [];
       const data = await k8sGet<{ items?: any[] }>("/apis/batch/v1/cronjobs", token);
       return (data.items ?? []).map(mapCronJob).sort((a, b) => a.name.localeCompare(b.name));
+    },
+
+    async getPodLogs(namespace: string, pod: string, tailLines = 50): Promise<string> {
+      const token = readToken();
+      if (!token) return "";
+      const clamped = Math.max(1, Math.min(200, Math.floor(tailLines)));
+      return await k8sGetText(
+        `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log?tailLines=${clamped}`,
+        token
+      );
+    },
+
+    async listEvents(namespace?: string, limit = 30): Promise<EventSummary[]> {
+      const token = readToken();
+      if (!token) return [];
+      const path = namespace
+        ? `/api/v1/namespaces/${encodeURIComponent(namespace)}/events`
+        : "/api/v1/events";
+      const data = await k8sGet<{ items?: any[] }>(path, token);
+      const events = (data.items ?? []).map((item: any) => ({
+        namespace: item?.metadata?.namespace ?? "default",
+        name: item?.involvedObject?.name ?? item?.metadata?.name ?? "unknown",
+        type: item?.type ?? "Normal",
+        reason: item?.reason ?? "",
+        message: item?.message ?? "",
+        count: item?.count ?? 1,
+        lastTimestamp: item?.lastTimestamp ?? item?.eventTime ?? item?.metadata?.creationTimestamp ?? null,
+      }));
+      events.sort((a, b) => String(b.lastTimestamp ?? "").localeCompare(String(a.lastTimestamp ?? "")));
+      return events.slice(0, Math.max(1, Math.min(100, Math.floor(limit))));
+    },
+
+    async getNodeMetrics(): Promise<NodeMetricsSummary[]> {
+      const token = readToken();
+      if (!token) return [];
+      const data = await k8sGet<{ items?: any[] }>("/apis/metrics.k8s.io/v1beta1/nodes", token);
+      return (data.items ?? []).map((item: any) => ({
+        name: item?.metadata?.name ?? "unknown",
+        cpu: item?.usage?.cpu ?? "0",
+        memory: item?.usage?.memory ?? "0",
+        timestamp: item?.timestamp ?? "",
+      }));
     },
 
     async getClusterOverview(): Promise<ClusterOverview> {

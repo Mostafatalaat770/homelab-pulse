@@ -1,0 +1,69 @@
+name: CI/CD — Build ARM64 & GitOps Deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: meta
+        run: echo "short_sha=$(echo ${GITHUB_SHA} | cut -c1-7)" >> $GITHUB_OUTPUT
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ARM64 image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          tags: |
+            ghcr.io/mostafatalaat770/homelab-pulse:sha-${{ steps.meta.outputs.short_sha }}
+            ghcr.io/mostafatalaat770/homelab-pulse:latest
+
+      - name: Checkout homelab-k8s
+        uses: actions/checkout@v4
+        with:
+          repository: Mostafatalaat770/homelab-k8s
+          ssh-key: ${{ secrets.HOMELAB_K8S_DEPLOY_KEY }}
+          path: homelab-k8s
+
+      - name: Bump image tag in homelab-k8s and push
+        working-directory: homelab-k8s
+        run: |
+          NEW_IMAGE="ghcr.io/mostafatalaat770/homelab-pulse:sha-${{ steps.meta.outputs.short_sha }}"
+          sed -i "s|image: ghcr.io/mostafatalaat770/homelab-pulse:.*|image: ${NEW_IMAGE}|" workloads/homelab-pulse/deployment.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add workloads/homelab-pulse/deployment.yaml
+          if git diff --cached --quiet; then
+            echo "No image change to commit"
+          else
+            git commit -m "chore(pulse): deploy sha-${{ steps.meta.outputs.short_sha }}"
+            git push origin main
+          fi

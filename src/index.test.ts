@@ -1,0 +1,110 @@
+import { describe, expect, it } from "bun:test";
+import type { K8sClient } from "./k8s";
+import { createApp } from "./index";
+
+const mockK8s: K8sClient = {
+  async getClusterOverview() {
+    return {
+      inCluster: true,
+      timestamp: "2026-12-05T10:00:00Z",
+      nodes: [
+        {
+          name: "oci-arm-01",
+          ready: true,
+          arch: "arm64",
+          kubelet: "v1.37.3+k3s1",
+          cpuCapacity: "4",
+          memoryCapacity: "24Gi",
+        },
+      ],
+      argoApps: [
+        { name: "sure", sync: "Synced", health: "Healthy", revision: "abc1234" },
+        { name: "openbao", sync: "Synced", health: "Healthy", revision: "def5678" },
+      ],
+      pods: { total: 12, running: 12, nonRunning: [] },
+      cronJobs: [
+        { name: "sure-backup", namespace: "sure", schedule: "0 2 * * *", suspend: false, lastSchedule: null },
+      ],
+    };
+  },
+  async listPods(namespace?: string) {
+    const pods = [
+      { name: "sure-web-1", namespace: "sure", phase: "Running", ready: true, restarts: 0, node: "oci-arm-01" },
+      { name: "openbao-0", namespace: "openbao", phase: "Running", ready: true, restarts: 0, node: "oci-arm-01" },
+    ];
+    return namespace ? pods.filter((p) => p.namespace === namespace) : pods;
+  },
+  async listArgoApps() {
+    return [{ name: "sure", sync: "Synced", health: "Healthy", revision: "abc1234" }];
+  },
+  async listCronJobs() {
+    return [{ name: "sure-backup", namespace: "sure", schedule: "0 2 * * *", suspend: false, lastSchedule: null }];
+  },
+};
+
+const app = createApp({ k8s: mockK8s, gitSha: "1a2b3c4d", tailnetDomain: "example.ts.net" });
+
+describe("homelab-pulse", () => {
+  it("responds ok on /healthz", async () => {
+    const res = await app(new Request("http://localhost/healthz"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, gitSha: "1a2b3c4d" });
+  });
+
+  it("returns cluster snapshot on /api/status", async () => {
+    const res = await app(new Request("http://localhost/api/status"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.nodes[0].name).toBe("oci-arm-01");
+    expect(body.argoApps).toHaveLength(2);
+  });
+
+  it("renders dashboard HTML with commit sha and links", async () => {
+    const res = await app(new Request("http://localhost/"));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Homelab Pulse");
+    expect(html).toContain("1a2b3c4");
+    expect(html).toContain("https://sure.example.ts.net");
+  });
+
+  it("handles MCP initialize, tools/list, and tools/call", async () => {
+    const initRes = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      })
+    );
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as any;
+    expect(initJson.result.serverInfo.name).toBe("homelab-pulse");
+
+    const listRes = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      })
+    );
+    const listJson = (await listRes.json()) as any;
+    expect(listJson.result.tools.map((t: any) => t.name)).toContain("list_argocd_apps");
+
+    const callRes = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "list_pods", arguments: { namespace: "sure" } },
+        }),
+      })
+    );
+    const callJson = (await callRes.json()) as any;
+    const parsed = JSON.parse(callJson.result.content[0].text);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].name).toBe("sure-web-1");
+  });
+});

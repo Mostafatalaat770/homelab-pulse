@@ -1,0 +1,196 @@
+import { existsSync, readFileSync } from "node:fs";
+
+const SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const K8S_HOST = process.env.KUBERNETES_SERVICE_HOST
+  ? `https://${process.env.KUBERNETES_SERVICE_HOST}:${process.env.KUBERNETES_SERVICE_PORT_HTTPS ?? "443"}`
+  : "https://kubernetes.default.svc";
+
+export interface PodSummary {
+  name: string;
+  namespace: string;
+  phase: string;
+  ready: boolean;
+  restarts: number;
+  node: string;
+}
+
+export interface ArgoAppSummary {
+  name: string;
+  sync: string;
+  health: string;
+  revision: string;
+}
+
+export interface CronJobSummary {
+  name: string;
+  namespace: string;
+  schedule: string;
+  suspend: boolean;
+  lastSchedule: string | null;
+}
+
+export interface NodeSummary {
+  name: string;
+  ready: boolean;
+  arch: string;
+  kubelet: string;
+  cpuCapacity: string;
+  memoryCapacity: string;
+}
+
+export interface ClusterOverview {
+  inCluster: boolean;
+  timestamp: string;
+  nodes: NodeSummary[];
+  argoApps: ArgoAppSummary[];
+  pods: {
+    total: number;
+    running: number;
+    nonRunning: PodSummary[];
+  };
+  cronJobs: CronJobSummary[];
+  error?: string;
+}
+
+export interface K8sClient {
+  getClusterOverview(): Promise<ClusterOverview>;
+  listPods(namespace?: string): Promise<PodSummary[]>;
+  listArgoApps(): Promise<ArgoAppSummary[]>;
+  listCronJobs(): Promise<CronJobSummary[]>;
+}
+
+async function k8sGet<T>(path: string, token: string): Promise<T> {
+  const res = await fetch(`${K8S_HOST}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    // In-cluster self-signed API server cert; authenticated via ServiceAccount token
+    tls: { rejectUnauthorized: false },
+  } as RequestInit);
+  if (!res.ok) {
+    throw new Error(`K8s API ${path} returned ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+function mapPod(item: any): PodSummary {
+  const statuses: any[] = item?.status?.containerStatuses ?? [];
+  const ready = statuses.length > 0 && statuses.every((c) => Boolean(c.ready));
+  const restarts = statuses.reduce((acc, c) => acc + (c.restartCount ?? 0), 0);
+  return {
+    name: item?.metadata?.name ?? "unknown",
+    namespace: item?.metadata?.namespace ?? "default",
+    phase: item?.status?.phase ?? "Unknown",
+    ready,
+    restarts,
+    node: item?.spec?.nodeName ?? "",
+  };
+}
+
+function mapArgoApp(item: any): ArgoAppSummary {
+  return {
+    name: item?.metadata?.name ?? "unknown",
+    sync: item?.status?.sync?.status ?? "Unknown",
+    health: item?.status?.health?.status ?? "Unknown",
+    revision: String(item?.status?.sync?.revision ?? "").slice(0, 7),
+  };
+}
+
+function mapCronJob(item: any): CronJobSummary {
+  return {
+    name: item?.metadata?.name ?? "unknown",
+    namespace: item?.metadata?.namespace ?? "default",
+    schedule: item?.spec?.schedule ?? "",
+    suspend: Boolean(item?.spec?.suspend),
+    lastSchedule: item?.status?.lastScheduleTime ?? null,
+  };
+}
+
+function mapNode(item: any): NodeSummary {
+  const conds: any[] = item?.status?.conditions ?? [];
+  const ready = conds.some((c) => c.type === "Ready" && c.status === "True");
+  return {
+    name: item?.metadata?.name ?? "unknown",
+    ready,
+    arch: item?.status?.nodeInfo?.architecture ?? "",
+    kubelet: item?.status?.nodeInfo?.kubeletVersion ?? "",
+    cpuCapacity: item?.status?.capacity?.cpu ?? "",
+    memoryCapacity: item?.status?.capacity?.memory ?? "",
+  };
+}
+
+export function createInClusterK8sClient(): K8sClient {
+  const readToken = (): string | null =>
+    existsSync(SA_TOKEN_PATH) ? readFileSync(SA_TOKEN_PATH, "utf8").trim() : null;
+
+  return {
+    async listPods(namespace?: string): Promise<PodSummary[]> {
+      const token = readToken();
+      if (!token) return [];
+      const path = namespace
+        ? `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods`
+        : "/api/v1/pods";
+      const data = await k8sGet<{ items?: any[] }>(path, token);
+      return (data.items ?? []).map(mapPod);
+    },
+
+    async listArgoApps(): Promise<ArgoAppSummary[]> {
+      const token = readToken();
+      if (!token) return [];
+      const data = await k8sGet<{ items?: any[] }>(
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications",
+        token
+      );
+      return (data.items ?? []).map(mapArgoApp).sort((a, b) => a.name.localeCompare(b.name));
+    },
+
+    async listCronJobs(): Promise<CronJobSummary[]> {
+      const token = readToken();
+      if (!token) return [];
+      const data = await k8sGet<{ items?: any[] }>("/apis/batch/v1/cronjobs", token);
+      return (data.items ?? []).map(mapCronJob).sort((a, b) => a.name.localeCompare(b.name));
+    },
+
+    async getClusterOverview(): Promise<ClusterOverview> {
+      const token = readToken();
+      const timestamp = new Date().toISOString();
+      if (!token) {
+        return {
+          inCluster: false,
+          timestamp,
+          nodes: [],
+          argoApps: [],
+          pods: { total: 0, running: 0, nonRunning: [] },
+          cronJobs: [],
+        };
+      }
+
+      try {
+        const [nodesRaw, pods, argoApps, cronJobs] = await Promise.all([
+          k8sGet<{ items?: any[] }>("/api/v1/nodes", token),
+          this.listPods(),
+          this.listArgoApps(),
+          this.listCronJobs(),
+        ]);
+        const running = pods.filter((p) => p.phase === "Running" && p.ready).length;
+        const nonRunning = pods.filter((p) => p.phase !== "Succeeded" && (!p.ready || p.phase !== "Running"));
+        return {
+          inCluster: true,
+          timestamp,
+          nodes: (nodesRaw.items ?? []).map(mapNode),
+          argoApps,
+          pods: { total: pods.length, running, nonRunning },
+          cronJobs,
+        };
+      } catch (err) {
+        return {
+          inCluster: true,
+          timestamp,
+          nodes: [],
+          argoApps: [],
+          pods: { total: 0, running: 0, nonRunning: [] },
+          cronJobs: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  };
+}

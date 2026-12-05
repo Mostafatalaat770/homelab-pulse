@@ -1,0 +1,9 @@
+{
+  "name": "homelab-pulse",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test"
+  }
+}

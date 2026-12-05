@@ -107,4 +107,37 @@ describe("homelab-pulse", () => {
     expect(parsed).toHaveLength(1);
     expect(parsed[0].name).toBe("sure-web-1");
   });
+
+  it("enforces Bearer token auth on /mcp when mcpAuthToken is set", async () => {
+    const authedApp = createApp({ k8s: mockK8s, gitSha: "1a2b3c4d", mcpAuthToken: "super-secret" });
+
+    const unauthRes = await authedApp(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(unauthRes.status).toBe(401);
+
+    const wrongRes = await authedApp(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(wrongRes.status).toBe(401);
+
+    const okRes = await authedApp(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer super-secret" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as any;
+    expect(okJson.result.tools).toHaveLength(4);
+  });
 });

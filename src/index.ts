@@ -31,7 +31,7 @@ export function createApp(deps?: { k8s?: K8sClient; gitSha?: string; tailnetDoma
       return Response.json({ ...overview, gitSha });
     }
 
-    if (url.pathname === "/mcp") {
+    if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
       if (req.method === "GET") {
         return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, OPTIONS" } });
       }
@@ -39,7 +39,8 @@ export function createApp(deps?: { k8s?: K8sClient; gitSha?: string; tailnetDoma
         if (mcpAuthToken) {
           const auth = req.headers.get("authorization") ?? "";
           const apiKey = req.headers.get("x-api-key") ?? "";
-          if (auth !== `Bearer ${mcpAuthToken}` && apiKey !== mcpAuthToken) {
+          const pathToken = url.pathname.startsWith("/mcp/") ? url.pathname.slice("/mcp/".length) : "";
+          if (auth !== `Bearer ${mcpAuthToken}` && apiKey !== mcpAuthToken && pathToken !== mcpAuthToken) {
             return Response.json(
               { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } },
               { status: 401, headers: { "WWW-Authenticate": "Bearer", "Access-Control-Allow-Origin": "*" } }

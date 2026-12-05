@@ -139,5 +139,25 @@ describe("homelab-pulse", () => {
     expect(okRes.status).toBe(200);
     const okJson = (await okRes.json()) as any;
     expect(okJson.result.tools).toHaveLength(4);
+
+    const wrongPathRes = await authedApp(
+      new Request("http://localhost/mcp/wrong", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(wrongPathRes.status).toBe(401);
+
+    const okPathRes = await authedApp(
+      new Request("http://localhost/mcp/super-secret", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(okPathRes.status).toBe(200);
+    const okPathJson = (await okPathRes.json()) as any;
+    expect(okPathJson.result.tools).toHaveLength(4);
   });
 });

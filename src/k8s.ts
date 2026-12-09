@@ -1,9 +1,20 @@
 import { existsSync, readFileSync } from "node:fs";
 
 const SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const CA_CERT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+const CA_CERT = existsSync(CA_CERT_PATH) ? readFileSync(CA_CERT_PATH, "utf8") : undefined;
 const K8S_HOST = process.env.KUBERNETES_SERVICE_HOST
   ? `https://${process.env.KUBERNETES_SERVICE_HOST}:${process.env.KUBERNETES_SERVICE_PORT_HTTPS ?? "443"}`
   : "https://kubernetes.default.svc";
+const K8S_NAME_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const BLOCKED_LOG_NAMESPACES = new Set(["openbao", "external-secrets", "kube-system", "argocd", "tailscale"]);
+const K8S_FETCH_TIMEOUT_MS = 10_000;
+
+function assertValidK8sName(value: string, field: string): void {
+  if (!K8S_NAME_RE.test(value) || value.length > 253) {
+    throw new Error(`Invalid ${field}: ${value}`);
+  }
+}
 
 export interface PodSummary {
   name: string;
@@ -82,8 +93,8 @@ export interface K8sClient {
 async function k8sGet<T>(path: string, token: string): Promise<T> {
   const res = await fetch(`${K8S_HOST}${path}`, {
     headers: { Authorization: `Bearer ${token}` },
-    // In-cluster self-signed API server cert; authenticated via ServiceAccount token
-    tls: { rejectUnauthorized: false },
+    signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
+    ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
   } as RequestInit);
   if (!res.ok) {
     throw new Error(`K8s API ${path} returned ${res.status}`);
@@ -94,7 +105,8 @@ async function k8sGet<T>(path: string, token: string): Promise<T> {
 async function k8sGetText(path: string, token: string): Promise<string> {
   const res = await fetch(`${K8S_HOST}${path}`, {
     headers: { Authorization: `Bearer ${token}` },
-    tls: { rejectUnauthorized: false },
+    signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
+    ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
   } as RequestInit);
   if (!res.ok) {
     throw new Error(`K8s API ${path} returned ${res.status}`);
@@ -149,11 +161,21 @@ function mapNode(item: any): NodeSummary {
 }
 
 export function createInClusterK8sClient(): K8sClient {
-  const readToken = (): string | null =>
-    existsSync(SA_TOKEN_PATH) ? readFileSync(SA_TOKEN_PATH, "utf8").trim() : null;
+  let cachedToken: string | null = null;
+  let cachedTokenAt = 0;
+  const readToken = (): string | null => {
+    const now = Date.now();
+    if (cachedToken !== null && now - cachedTokenAt < 60_000) {
+      return cachedToken;
+    }
+    cachedToken = existsSync(SA_TOKEN_PATH) ? readFileSync(SA_TOKEN_PATH, "utf8").trim() : null;
+    cachedTokenAt = now;
+    return cachedToken;
+  };
 
   return {
     async listPods(namespace?: string): Promise<PodSummary[]> {
+      if (namespace) assertValidK8sName(namespace, "namespace");
       const token = readToken();
       if (!token) return [];
       const path = namespace
@@ -181,16 +203,22 @@ export function createInClusterK8sClient(): K8sClient {
     },
 
     async getPodLogs(namespace: string, pod: string, tailLines = 50): Promise<string> {
+      assertValidK8sName(namespace, "namespace");
+      assertValidK8sName(pod, "pod");
+      if (BLOCKED_LOG_NAMESPACES.has(namespace)) {
+        throw new Error(`Log access denied for namespace: ${namespace}`);
+      }
       const token = readToken();
       if (!token) return "";
       const clamped = Math.max(1, Math.min(200, Math.floor(tailLines)));
       return await k8sGetText(
-        `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log?tailLines=${clamped}`,
+        `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log?tailLines=${clamped}&limitBytes=65536`,
         token
       );
     },
 
     async listEvents(namespace?: string, limit = 30): Promise<EventSummary[]> {
+      if (namespace) assertValidK8sName(namespace, "namespace");
       const token = readToken();
       if (!token) return [];
       const path = namespace

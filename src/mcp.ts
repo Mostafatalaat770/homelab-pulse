@@ -105,41 +105,52 @@ export async function handleMcpRequest(
     const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
     let data: unknown;
 
-    if (toolName === "cluster_overview") {
-      data = await k8s.getClusterOverview();
-    } else if (toolName === "list_pods") {
-      const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
-      data = await k8s.listPods(ns);
-    } else if (toolName === "list_argocd_apps") {
-      data = await k8s.listArgoApps();
-    } else if (toolName === "list_cronjobs") {
-      data = await k8s.listCronJobs();
-    } else if (toolName === "get_pod_logs") {
-      if (typeof args.namespace !== "string" || typeof args.pod !== "string" || !args.namespace || !args.pod) {
+    try {
+      if (toolName === "cluster_overview") {
+        data = await k8s.getClusterOverview();
+      } else if (toolName === "list_pods") {
+        const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
+        data = await k8s.listPods(ns);
+      } else if (toolName === "list_argocd_apps") {
+        data = await k8s.listArgoApps();
+      } else if (toolName === "list_cronjobs") {
+        data = await k8s.listCronJobs();
+      } else if (toolName === "get_pod_logs") {
+        if (typeof args.namespace !== "string" || typeof args.pod !== "string" || !args.namespace || !args.pod) {
+          return {
+            status: 200,
+            payload: {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: "Missing required arguments: namespace and pod" },
+            },
+          };
+        }
+        const tail = typeof args.tailLines === "number" ? args.tailLines : 50;
+        data = await k8s.getPodLogs(args.namespace, args.pod, tail);
+      } else if (toolName === "list_events") {
+        const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
+        const limit = typeof args.limit === "number" ? args.limit : 30;
+        data = await k8s.listEvents(ns, limit);
+      } else if (toolName === "node_metrics") {
+        data = await k8s.getNodeMetrics();
+      } else {
         return {
           status: 200,
           payload: {
             jsonrpc: "2.0",
             id,
-            error: { code: -32602, message: "Missing required arguments: namespace and pod" },
+            error: { code: -32602, message: `Unknown tool: ${String(toolName)}` },
           },
         };
       }
-      const tail = typeof args.tailLines === "number" ? args.tailLines : 50;
-      data = await k8s.getPodLogs(args.namespace, args.pod, tail);
-    } else if (toolName === "list_events") {
-      const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
-      const limit = typeof args.limit === "number" ? args.limit : 30;
-      data = await k8s.listEvents(ns, limit);
-    } else if (toolName === "node_metrics") {
-      data = await k8s.getNodeMetrics();
-    } else {
+    } catch (err) {
       return {
         status: 200,
         payload: {
           jsonrpc: "2.0",
           id,
-          error: { code: -32602, message: `Unknown tool: ${String(toolName)}` },
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
         },
       };
     }

@@ -195,4 +195,63 @@ describe("homelab-pulse", () => {
     const metricsJson = (await metricsRes.json()) as any;
     expect(JSON.parse(metricsJson.result.content[0].text)[0].name).toBe("oci-arm-01");
   });
+
+  it("fails closed on /mcp when requireMcpAuth is true and token is empty", async () => {
+    const lockedApp = createApp({ k8s: mockK8s, gitSha: "1a2b3c4d", mcpAuthToken: "", requireMcpAuth: true });
+    const res = await lockedApp(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    );
+    expect(res.status).toBe(503);
+  });
+
+  it("rejects null JSON body and oversized bodies on /mcp", async () => {
+    const nullRes = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "null",
+      })
+    );
+    expect(nullRes.status).toBe(400);
+
+    const bigBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", pad: "a".repeat(70_000) });
+    const bigRes = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bigBody,
+      })
+    );
+    expect(bigRes.status).toBe(413);
+  });
+
+  it("returns JSON-RPC -32000 error when k8s call throws", async () => {
+    const failingK8s: K8sClient = {
+      ...mockK8s,
+      async getPodLogs() {
+        throw new Error("Log access denied for namespace: openbao");
+      },
+    };
+    const failingApp = createApp({ k8s: failingK8s, gitSha: "1a2b3c4d" });
+    const res = await failingApp(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: { name: "get_pod_logs", arguments: { namespace: "openbao", pod: "openbao-0" } },
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+    expect(json.error.code).toBe(-32000);
+    expect(json.error.message).toContain("openbao");
+  });
 });

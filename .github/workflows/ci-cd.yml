@@ -3,17 +3,27 @@ name: CI/CD — Build ARM64 & GitOps Deploy
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
       - run: bun test
+      - run: bunx tsc --noEmit
 
   build-and-deploy:
     needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -58,6 +68,7 @@ jobs:
         run: |
           NEW_IMAGE="ghcr.io/mostafatalaat770/homelab-pulse:sha-${{ steps.meta.outputs.short_sha }}"
           sed -i "s|image: ghcr.io/mostafatalaat770/homelab-pulse:.*|image: ${NEW_IMAGE}|" workloads/homelab-pulse/deployment.yaml
+          grep -q "${NEW_IMAGE}" workloads/homelab-pulse/deployment.yaml
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add workloads/homelab-pulse/deployment.yaml

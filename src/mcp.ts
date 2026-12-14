@@ -36,13 +36,22 @@ const TOOLS = [
   },
   {
     name: "get_pod_logs",
-    description: "Fetch the most recent log lines for a specific Kubernetes pod.",
+    description:
+      "Fetch the most recent log lines for a specific Kubernetes pod. Supports optional container name (auto-selects first container for multi-container pods when omitted) and previous crashed container logs.",
     inputSchema: {
       type: "object",
       properties: {
         namespace: { type: "string", description: "Kubernetes namespace of the pod" },
         pod: { type: "string", description: "Exact pod name" },
         tailLines: { type: "number", description: "Number of trailing log lines (1-200, default 50)" },
+        container: {
+          type: "string",
+          description: "Optional container name for multi-container pods (defaults to first container if omitted)",
+        },
+        previous: {
+          type: "boolean",
+          description: "If true, fetch logs from the previous terminated container instance (default false)",
+        },
       },
       required: ["namespace", "pod"],
       additionalProperties: false,
@@ -127,7 +136,12 @@ export async function handleMcpRequest(
           };
         }
         const tail = typeof args.tailLines === "number" ? args.tailLines : 50;
-        data = await k8s.getPodLogs(args.namespace, args.pod, tail);
+        const container =
+          typeof args.container === "string" && args.container.trim().length > 0
+            ? args.container.trim()
+            : undefined;
+        const previous = args.previous === true;
+        data = await k8s.getPodLogs(args.namespace, args.pod, tail, { container, previous });
       } else if (toolName === "list_events") {
         const ns = typeof args.namespace === "string" && args.namespace.length > 0 ? args.namespace : undefined;
         const limit = typeof args.limit === "number" ? args.limit : 30;

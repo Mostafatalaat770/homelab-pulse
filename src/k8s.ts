@@ -80,38 +80,41 @@ export interface NodeMetricsSummary {
   timestamp: string;
 }
 
+export interface PodLogsOptions {
+  container?: string;
+  previous?: boolean;
+}
+
 export interface K8sClient {
   getClusterOverview(): Promise<ClusterOverview>;
   listPods(namespace?: string): Promise<PodSummary[]>;
   listArgoApps(): Promise<ArgoAppSummary[]>;
   listCronJobs(): Promise<CronJobSummary[]>;
-  getPodLogs(namespace: string, pod: string, tailLines?: number): Promise<string>;
+  getPodLogs(
+    namespace: string,
+    pod: string,
+    tailLines?: number,
+    options?: PodLogsOptions
+  ): Promise<string>;
   listEvents(namespace?: string, limit?: number): Promise<EventSummary[]>;
   getNodeMetrics(): Promise<NodeMetricsSummary[]>;
 }
 
-async function k8sGet<T>(path: string, token: string): Promise<T> {
-  const res = await fetch(`${K8S_HOST}${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
-    ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
-  } as RequestInit);
-  if (!res.ok) {
-    throw new Error(`K8s API ${path} returned ${res.status}`);
-  }
-  return (await res.json()) as T;
+export interface K8sClientDeps {
+  fetchFn?: typeof fetch;
+  readTokenFn?: () => string | null;
+  k8sHost?: string;
 }
 
-async function k8sGetText(path: string, token: string): Promise<string> {
-  const res = await fetch(`${K8S_HOST}${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
-    ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
-  } as RequestInit);
-  if (!res.ok) {
-    throw new Error(`K8s API ${path} returned ${res.status}`);
+class K8sHttpError extends Error {
+  readonly status: number;
+  readonly path: string;
+
+  constructor(path: string, status: number) {
+    super(`K8s API ${path} returned ${status}`);
+    this.status = status;
+    this.path = path;
   }
-  return await res.text();
 }
 
 function mapPod(item: any): PodSummary {
@@ -160,10 +163,14 @@ function mapNode(item: any): NodeSummary {
   };
 }
 
-export function createInClusterK8sClient(): K8sClient {
+export function createInClusterK8sClient(deps: K8sClientDeps = {}): K8sClient {
+  const fetchFn = deps.fetchFn ?? fetch;
+  const k8sHost = deps.k8sHost ?? K8S_HOST;
   let cachedToken: string | null = null;
   let cachedTokenAt = 0;
+
   const readToken = (): string | null => {
+    if (deps.readTokenFn) return deps.readTokenFn();
     const now = Date.now();
     if (cachedToken !== null && now - cachedTokenAt < 60_000) {
       return cachedToken;
@@ -172,6 +179,30 @@ export function createInClusterK8sClient(): K8sClient {
     cachedTokenAt = now;
     return cachedToken;
   };
+
+  async function k8sGet<T>(path: string, token: string): Promise<T> {
+    const res = await fetchFn(`${k8sHost}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
+      ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
+    } as RequestInit);
+    if (!res.ok) {
+      throw new K8sHttpError(path, res.status);
+    }
+    return (await res.json()) as T;
+  }
+
+  async function k8sGetText(path: string, token: string): Promise<string> {
+    const res = await fetchFn(`${k8sHost}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(K8S_FETCH_TIMEOUT_MS),
+      ...(CA_CERT ? { tls: { ca: CA_CERT } } : {}),
+    } as RequestInit);
+    if (!res.ok) {
+      throw new K8sHttpError(path, res.status);
+    }
+    return await res.text();
+  }
 
   return {
     async listPods(namespace?: string): Promise<PodSummary[]> {
@@ -202,19 +233,58 @@ export function createInClusterK8sClient(): K8sClient {
       return (data.items ?? []).map(mapCronJob).sort((a, b) => a.name.localeCompare(b.name));
     },
 
-    async getPodLogs(namespace: string, pod: string, tailLines = 50): Promise<string> {
+    async getPodLogs(
+      namespace: string,
+      pod: string,
+      tailLines = 50,
+      options: PodLogsOptions = {}
+    ): Promise<string> {
       assertValidK8sName(namespace, "namespace");
       assertValidK8sName(pod, "pod");
+      const container =
+        typeof options.container === "string" && options.container.trim().length > 0
+          ? options.container.trim()
+          : undefined;
+      if (container) {
+        assertValidK8sName(container, "container");
+      }
+      const previous = options.previous === true;
+
       if (BLOCKED_LOG_NAMESPACES.has(namespace)) {
         throw new Error(`Log access denied for namespace: ${namespace}`);
       }
       const token = readToken();
       if (!token) return "";
+
       const clamped = Math.max(1, Math.min(200, Math.floor(tailLines)));
-      return await k8sGetText(
-        `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log?tailLines=${clamped}&limitBytes=65536`,
-        token
-      );
+      const basePath = `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log`;
+      const buildQuery = (selectedContainer?: string): string => {
+        let q = `?tailLines=${clamped}&limitBytes=65536`;
+        if (selectedContainer) {
+          q += `&container=${encodeURIComponent(selectedContainer)}`;
+        }
+        if (previous) {
+          q += "&previous=true";
+        }
+        return q;
+      };
+
+      try {
+        return await k8sGetText(`${basePath}${buildQuery(container)}`, token);
+      } catch (err) {
+        if (!container && err instanceof K8sHttpError && err.status === 400) {
+          const podSpec = await k8sGet<{ spec?: { containers?: Array<{ name?: string }> } }>(
+            `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}`,
+            token
+          );
+          const firstContainer = podSpec?.spec?.containers?.find((c) => Boolean(c?.name))?.name;
+          if (firstContainer) {
+            const logs = await k8sGetText(`${basePath}${buildQuery(firstContainer)}`, token);
+            return `[container: ${firstContainer}]\n${logs}`;
+          }
+        }
+        throw err;
+      }
     },
 
     async listEvents(namespace?: string, limit = 30): Promise<EventSummary[]> {

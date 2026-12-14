@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { K8sClient } from "./k8s";
+import { createInClusterK8sClient, type K8sClient, type PodLogsOptions } from "./k8s";
 import { createApp } from "./index";
 
 const mockK8s: K8sClient = {
@@ -40,8 +40,8 @@ const mockK8s: K8sClient = {
   async listCronJobs() {
     return [{ name: "sure-backup", namespace: "sure", schedule: "0 2 * * *", suspend: false, lastSchedule: null }];
   },
-  async getPodLogs(namespace: string, pod: string, tailLines = 50) {
-    return `[${namespace}/${pod}] tail=${tailLines} ok`;
+  async getPodLogs(namespace: string, pod: string, tailLines = 50, options: PodLogsOptions = {}) {
+    return `[${namespace}/${pod}] tail=${tailLines} container=${options.container ?? "default"} previous=${Boolean(options.previous)}`;
   },
   async listEvents(namespace?: string) {
     return [
@@ -125,6 +125,74 @@ describe("homelab-pulse", () => {
     const parsed = JSON.parse(callJson.result.content[0].text);
     expect(parsed).toHaveLength(1);
     expect(parsed[0].name).toBe("sure-web-1");
+  });
+
+  it("passes container and previous options to get_pod_logs via MCP", async () => {
+    const res = await app(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "get_pod_logs",
+            arguments: {
+              namespace: "n8n",
+              pod: "n8n-abc123",
+              tailLines: 25,
+              container: "task-runners",
+              previous: true,
+            },
+          },
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+    const text = JSON.parse(json.result.content[0].text);
+    expect(text).toBe("[n8n/n8n-abc123] tail=25 container=task-runners previous=true");
+  });
+
+  it("supports explicit container, previous=true, and multi-container fallback in K8sClient.getPodLogs", async () => {
+    const calls: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/log?tailLines=20&limitBytes=65536&container=task-runners&previous=true")) {
+        return new Response("runner crashed\n", { status: 200 });
+      }
+      if (url.endsWith("/pods/n8n-multi/log?tailLines=50&limitBytes=65536")) {
+        return new Response("a container name must be specified", { status: 400 });
+      }
+      if (url.endsWith("/pods/n8n-multi")) {
+        return new Response(
+          JSON.stringify({ spec: { containers: [{ name: "n8n" }, { name: "task-runners" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/pods/n8n-multi/log?tailLines=50&limitBytes=65536&container=n8n")) {
+        return new Response("n8n ready\n", { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const k8s = createInClusterK8sClient({
+      fetchFn: fakeFetch,
+      readTokenFn: () => "test-token",
+      k8sHost: "https://k8s.test",
+    });
+
+    const explicitLogs = await k8s.getPodLogs("n8n", "n8n-multi", 20, {
+      container: "task-runners",
+      previous: true,
+    });
+    expect(explicitLogs).toBe("runner crashed\n");
+
+    const fallbackLogs = await k8s.getPodLogs("n8n", "n8n-multi", 50);
+    expect(fallbackLogs).toBe("[container: n8n]\nn8n ready\n");
+    expect(calls).toContain("https://k8s.test/api/v1/namespaces/n8n/pods/n8n-multi");
   });
 
   it("enforces Bearer token auth on /mcp when mcpAuthToken is set", async () => {

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createInClusterK8sClient, type K8sClient } from "./k8s";
+import { createLokiClient, type LokiClient } from "./loki";
 import { handleMcpRequest } from "./mcp";
 import { renderDashboard } from "./ui";
 
@@ -15,6 +16,7 @@ function safeEqual(a: string, b: string): boolean {
 
 export function createApp(deps?: {
   k8s?: K8sClient;
+  loki?: LokiClient;
   gitSha?: string;
   tailnetDomain?: string;
   mcpAuthToken?: string;
@@ -22,6 +24,7 @@ export function createApp(deps?: {
   isShuttingDown?: () => boolean;
 }) {
   const k8s = deps?.k8s ?? createInClusterK8sClient();
+  const loki = deps?.loki ?? createLokiClient();
   const gitSha = deps?.gitSha ?? process.env.GIT_SHA ?? "dev";
   const tailnetDomain = deps?.tailnetDomain ?? process.env.TAILNET_DOMAIN ?? "";
   const mcpAuthToken = deps?.mcpAuthToken ?? process.env.MCP_AUTH_TOKEN ?? "";
@@ -140,7 +143,7 @@ export function createApp(deps?: {
             { status: 400, headers: corsHeaders }
           );
         }
-        const { status, payload } = await handleMcpRequest(parsed as Record<string, unknown>, k8s, gitSha);
+        const { status, payload } = await handleMcpRequest(parsed as Record<string, unknown>, k8s, gitSha, loki);
         if (payload === null) {
           return new Response(null, { status, headers: corsHeaders });
         }

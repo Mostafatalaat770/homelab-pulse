@@ -7,7 +7,19 @@ const K8S_HOST = process.env.KUBERNETES_SERVICE_HOST
   ? `https://${process.env.KUBERNETES_SERVICE_HOST}:${process.env.KUBERNETES_SERVICE_PORT_HTTPS ?? "443"}`
   : "https://kubernetes.default.svc";
 const K8S_NAME_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
-const BLOCKED_LOG_NAMESPACES = new Set(["openbao", "external-secrets", "kube-system", "argocd", "tailscale"]);
+const DEFAULT_BLOCKED_LOG_NAMESPACES = ["openbao", "external-secrets", "kube-system", "argocd", "tailscale"];
+
+export function parseBlockedLogNamespaces(raw?: string): Set<string> {
+  const source = raw ?? DEFAULT_BLOCKED_LOG_NAMESPACES.join(",");
+  return new Set(
+    source
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+export const BLOCKED_LOG_NAMESPACES = parseBlockedLogNamespaces(process.env.BLOCKED_LOG_NAMESPACES);
 const K8S_FETCH_TIMEOUT_MS = 10_000;
 
 function assertValidK8sName(value: string, field: string): void {

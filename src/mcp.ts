@@ -1,4 +1,5 @@
 import type { K8sClient } from "./k8s";
+import { createLokiClient, type LokiClient } from "./loki";
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -74,12 +75,31 @@ const TOOLS = [
     description: "Get live CPU and memory usage for cluster nodes from Kubernetes metrics-server.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "query_loki",
+    description:
+      "Query read-only logs from Loki for a single explicitly specified allowed namespace (blocked namespaces are denied).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        namespace: { type: "string", description: "Required Kubernetes namespace (must not be blocked)" },
+        pod: { type: "string", description: "Optional exact pod name filter" },
+        filter: { type: "string", description: 'Optional LogQL line filter stage, e.g. |= "error"' },
+        limit: { type: "number", description: "Max log entries to return (1-200, default 50)" },
+        start: { type: "string", description: "Optional Loki start timestamp (RFC3339 or Unix nanoseconds)" },
+        end: { type: "string", description: "Optional Loki end timestamp (RFC3339 or Unix nanoseconds)" },
+      },
+      required: ["namespace"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
   body: JsonRpcRequest,
   k8s: K8sClient,
-  version: string
+  version: string,
+  loki: LokiClient = createLokiClient()
 ): Promise<{ status: number; payload: Record<string, unknown> | null }> {
   const id = body.id ?? null;
 
@@ -148,6 +168,25 @@ export async function handleMcpRequest(
         data = await k8s.listEvents(ns, limit);
       } else if (toolName === "node_metrics") {
         data = await k8s.getNodeMetrics();
+      } else if (toolName === "query_loki") {
+        if (typeof args.namespace !== "string" || args.namespace.trim().length === 0) {
+          return {
+            status: 200,
+            payload: {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: "Missing required argument: namespace" },
+            },
+          };
+        }
+        data = await loki.queryLogs({
+          namespace: args.namespace,
+          pod: typeof args.pod === "string" ? args.pod : undefined,
+          filter: typeof args.filter === "string" ? args.filter : undefined,
+          limit: typeof args.limit === "number" ? args.limit : 50,
+          start: typeof args.start === "string" ? args.start : undefined,
+          end: typeof args.end === "string" ? args.end : undefined,
+        });
       } else {
         return {
           status: 200,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { createInClusterK8sClient, type K8sClient, type PodLogsOptions } from "./k8s";
+import { createInClusterK8sClient, parseBlockedLogNamespaces, type K8sClient, type PodLogsOptions } from "./k8s";
+import { createLokiClient } from "./loki";
 import { createApp } from "./index";
 
 const mockK8s: K8sClient = {
@@ -225,7 +226,7 @@ describe("homelab-pulse", () => {
     );
     expect(okRes.status).toBe(200);
     const okJson = (await okRes.json()) as any;
-    expect(okJson.result.tools).toHaveLength(7);
+    expect(okJson.result.tools).toHaveLength(8);
 
     const wrongPathRes = await authedApp(
       new Request("http://localhost/mcp/wrong", {
@@ -245,7 +246,7 @@ describe("homelab-pulse", () => {
     );
     expect(okPathRes.status).toBe(200);
     const okPathJson = (await okPathRes.json()) as any;
-    expect(okPathJson.result.tools).toHaveLength(7);
+    expect(okPathJson.result.tools).toHaveLength(8);
 
     const metricsRes = await authedApp(
       new Request("http://localhost/mcp/super-secret", {
@@ -321,5 +322,38 @@ describe("homelab-pulse", () => {
     const json = (await res.json()) as any;
     expect(json.error.code).toBe(-32000);
     expect(json.error.message).toContain("openbao");
+  });
+
+  it("parses BLOCKED_LOG_NAMESPACES with safe default fallback", () => {
+    const defaults = parseBlockedLogNamespaces(undefined);
+    expect(defaults.has("tailscale")).toBe(true);
+    expect(defaults.has("openbao")).toBe(true);
+
+    const custom = parseBlockedLogNamespaces("openbao, external-secrets, kube-system, argocd");
+    expect(custom.has("tailscale")).toBe(false);
+    expect(custom.has("openbao")).toBe(true);
+  });
+
+  it("enforces blocked namespaces and clamps limit in query_loki", async () => {
+    let calledUrl = "";
+    const loki = createLokiClient({
+      lokiUrl: "http://loki.monitoring.svc.cluster.local:3100",
+      blockedNamespaces: new Set(["openbao", "kube-system"]),
+      fetchFn: (async (input: string | URL | Request) => {
+        calledUrl = String(input);
+        return Response.json({
+          data: {
+            result: [{ stream: { namespace: "tailscale" }, values: [["1", "ready"]] }],
+          },
+        });
+      }) as typeof fetch,
+    });
+
+    await expect(loki.queryLogs({ namespace: "openbao" })).rejects.toThrow("Log access denied");
+
+    const result = await loki.queryLogs({ namespace: "tailscale", limit: 999 });
+    expect(calledUrl).toContain("/loki/api/v1/query_range?");
+    expect(calledUrl).toContain("limit=200");
+    expect(result.entries[0]?.line).toBe("ready");
   });
 });
